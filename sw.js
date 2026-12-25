@@ -1,10 +1,9 @@
-const CACHE_NAME = 'notariado-quest-v1';
+const CACHE_NAME = 'notariado-quest-v2';
 const STATIC_ASSETS = [
     './',
     './index.html',
     './manifest.json',
     './icon.svg',
-    './js/config.js',
     './js/questions.js',
     './js/app.js'
 ];

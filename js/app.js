@@ -1,22 +1,9 @@
 // ============================================================================
-// NotariadoQuest — Motor de Autenticación, Sincronización Cloud y Cuestionario
+// NotariadoQuest — Motor Local (localStorage) y Cuestionario
 // ============================================================================
 
+const STORAGE_KEY = 'notariado_quest_progress_v2';
 const THEME_KEY = 'notariado_quest_theme';
-const LOCAL_CACHE_PREFIX = 'notariado_quest_cloud_cache_';
-
-let supabaseClient = null;
-let authMode = 'login'; // 'login' | 'register'
-let syncDebounceTimer = null;
-let pendingCloudSync = false;
-
-let currentAuth = {
-    user: null,
-    email: null,
-    role: 'student',
-    fullName: '',
-    isAuthorized: false
-};
 
 let userState = {
     xp: 0,
@@ -63,53 +50,6 @@ function updateThemeIcon(isDark) {
     icon.className = isDark ? 'fa-solid fa-sun text-amber-300 text-sm' : 'fa-solid fa-moon text-slate-300 text-sm';
 }
 
-function isSupabaseConfigured() {
-    const cfg = window.NOTARIADO_CONFIG || {};
-    return Boolean(
-        cfg.SUPABASE_URL &&
-        cfg.SUPABASE_ANON_KEY &&
-        !cfg.SUPABASE_URL.includes('TU-PROYECTO') &&
-        !cfg.SUPABASE_ANON_KEY.includes('TU-ANON-KEY')
-    );
-}
-
-async function initApp() {
-    initTheme();
-    registerServiceWorker();
-
-    if (!isSupabaseConfigured()) {
-        document.getElementById('config-warning').classList.remove('hidden');
-        showAuthScreen();
-        return;
-    }
-
-    supabaseClient = window.supabase.createClient(
-        window.NOTARIADO_CONFIG.SUPABASE_URL,
-        window.NOTARIADO_CONFIG.SUPABASE_ANON_KEY
-    );
-
-    window.addEventListener('online', () => {
-        if (currentAuth.isAuthorized && pendingCloudSync) {
-            syncProgressToCloud();
-        } else {
-            updateSyncBadge(navigator.onLine ? 'synced' : 'offline');
-        }
-    });
-    window.addEventListener('offline', () => updateSyncBadge('offline'));
-
-    try {
-        const { data: { session } } = await supabaseClient.auth.getSession();
-        if (session && session.user) {
-            await handleAuthenticatedSession(session.user);
-        } else {
-            showAuthScreen();
-        }
-    } catch (err) {
-        console.error('Error inicializando sesión:', err);
-        showAuthScreen('No se pudo conectar con el servidor de autenticación.');
-    }
-}
-
 function registerServiceWorker() {
     if ('serviceWorker' in navigator) {
         navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -117,162 +57,8 @@ function registerServiceWorker() {
 }
 
 // ==========================================
-// AUTENTICACIÓN Y LISTA BLANCA
+// PERSISTENCIA EN LOCALSTORAGE
 // ==========================================
-function showAuthScreen(errorMsg = '') {
-    document.getElementById('loading-screen').classList.add('hidden');
-    document.getElementById('app-shell').classList.add('hidden');
-    document.getElementById('auth-view').classList.remove('hidden');
-
-    if (errorMsg) {
-        showAuthError(errorMsg);
-    } else {
-        hideAuthError();
-    }
-}
-
-function showAuthError(msg) {
-    const box = document.getElementById('auth-error-box');
-    document.getElementById('auth-error-text').textContent = msg;
-    box.classList.remove('hidden');
-}
-
-function hideAuthError() {
-    document.getElementById('auth-error-box').classList.add('hidden');
-}
-
-function switchAuthTab(mode) {
-    authMode = mode;
-    hideAuthError();
-    const loginTab = document.getElementById('tab-login');
-    const regTab = document.getElementById('tab-register');
-    const submitLabel = document.getElementById('auth-submit-label');
-    const passInput = document.getElementById('auth-password');
-
-    if (mode === 'login') {
-        loginTab.className = 'flex-1 py-2.5 text-xs font-extrabold rounded-xl bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm transition-all';
-        regTab.className = 'flex-1 py-2.5 text-xs font-extrabold rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all';
-        submitLabel.textContent = 'Ingresar al Simulador';
-        passInput.autocomplete = 'current-password';
-    } else {
-        regTab.className = 'flex-1 py-2.5 text-xs font-extrabold rounded-xl bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm transition-all';
-        loginTab.className = 'flex-1 py-2.5 text-xs font-extrabold rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-all';
-        submitLabel.textContent = 'Crear Contraseña y Activar';
-        passInput.autocomplete = 'new-password';
-    }
-}
-
-async function handleAuthSubmit(event) {
-    event.preventDefault();
-    hideAuthError();
-
-    if (!supabaseClient) {
-        showAuthError('Debes configurar Supabase en js/config.js antes de iniciar sesión.');
-        return;
-    }
-
-    const email = document.getElementById('auth-email').value.trim().toLowerCase();
-    const password = document.getElementById('auth-password').value;
-    const btn = document.getElementById('auth-submit-btn');
-    btn.disabled = true;
-
-    try {
-        if (authMode === 'login') {
-            const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
-            if (error) throw error;
-            if (data.user) {
-                await handleAuthenticatedSession(data.user);
-            }
-        } else {
-            const { data, error } = await supabaseClient.auth.signUp({ email, password });
-            if (error) throw error;
-            if (data.session && data.user) {
-                await handleAuthenticatedSession(data.user);
-            } else {
-                showToast('Revisa tu correo electrónico para confirmar tu cuenta y luego inicia sesión.', 'info');
-                switchAuthTab('login');
-            }
-        }
-    } catch (err) {
-        const msg = translateAuthError(err.message || '');
-        showAuthError(msg);
-    } finally {
-        btn.disabled = false;
-    }
-}
-
-function translateAuthError(msg) {
-    const m = msg.toLowerCase();
-    if (m.includes('invalid login credentials')) return 'Correo o contraseña incorrectos.';
-    if (m.includes('user already registered')) return 'Este correo ya tiene una cuenta activa. Usa la pestaña "Iniciar Sesión".';
-    if (m.includes('email not confirmed')) return 'Debes confirmar tu correo electrónico antes de ingresar.';
-    if (m.includes('password should be at least')) return 'La contraseña debe tener al menos 6 caracteres.';
-    return msg || 'Error de autenticación. Intenta nuevamente.';
-}
-
-async function handleAuthenticatedSession(user) {
-    const email = (user.email || '').trim().toLowerCase();
-
-    const { data: authRecord, error } = await supabaseClient
-        .from('authorized_users')
-        .select('email, full_name, role, is_active')
-        .eq('email', email)
-        .maybeSingle();
-
-    if (error) {
-        console.error('Error verificando autorización:', error);
-        await supabaseClient.auth.signOut();
-        showAuthScreen('Error verificando permisos de acceso. Verifica que ejecutaste supabase_schema.sql.');
-        return;
-    }
-
-    if (!authRecord || !authRecord.is_active) {
-        await supabaseClient.auth.signOut();
-        showAuthScreen('Acceso denegado: tu correo no está autorizado o fue desactivado por el administrador.');
-        return;
-    }
-
-    currentAuth = {
-        user,
-        email,
-        role: authRecord.role || 'student',
-        fullName: authRecord.full_name || '',
-        isAuthorized: true
-    };
-
-    document.getElementById('header-user-email').textContent = currentAuth.fullName || email;
-    const adminBtn = document.getElementById('admin-nav-btn');
-    if (currentAuth.role === 'admin') {
-        adminBtn.classList.remove('hidden');
-    } else {
-        adminBtn.classList.add('hidden');
-    }
-
-    await loadAndMergeProgress();
-
-    document.getElementById('loading-screen').classList.add('hidden');
-    document.getElementById('auth-view').classList.add('hidden');
-    document.getElementById('app-shell').classList.remove('hidden');
-
-    showHome();
-}
-
-async function handleLogout() {
-    if (supabaseClient) {
-        await supabaseClient.auth.signOut();
-    }
-    currentAuth = { user: null, email: null, role: 'student', fullName: '', isAuthorized: false };
-    showAuthScreen();
-    showToast('Sesión cerrada correctamente.', 'info');
-}
-
-// ==========================================
-// SINCRONIZACIÓN DE PROGRESO EN LA NUBE
-// ==========================================
-function getLocalCacheKey() {
-    return `${LOCAL_CACHE_PREFIX}${currentAuth.user ? currentAuth.user.id : 'anon'}`;
-}
-
 function getTodayISO() {
     return new Date().toISOString().slice(0, 10);
 }
@@ -292,275 +78,36 @@ function updateStreakForToday(lastDateStr, currentStreak) {
     return { streak: 1, lastStudyDate: today };
 }
 
-async function loadAndMergeProgress() {
-    updateSyncBadge('syncing');
-
-    let localData = null;
+function loadState() {
     try {
-        const raw = localStorage.getItem(getLocalCacheKey());
-        if (raw) localData = JSON.parse(raw);
-    } catch (e) {
-        localData = null;
-    }
-
-    let cloudData = null;
-    try {
-        const { data, error } = await supabaseClient
-            .from('user_progress')
-            .select('xp, streak, hearts, mastered_ids, completed_modules, last_study_date')
-            .eq('user_id', currentAuth.user.id)
-            .maybeSingle();
-
-        if (!error && data) {
-            cloudData = data;
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+            const parsed = JSON.parse(saved);
+            if (parsed && typeof parsed === 'object') {
+                const streakCalc = updateStreakForToday(parsed.lastStudyDate || null, Number(parsed.streak) || 1);
+                userState.xp = Number(parsed.xp) || 0;
+                userState.streak = streakCalc.streak;
+                userState.hearts = parsed.hearts !== undefined ? Number(parsed.hearts) : 5;
+                userState.masteredIds = Array.isArray(parsed.masteredIds) ? parsed.masteredIds : [];
+                userState.completedModules = Array.isArray(parsed.completedModules) ? parsed.completedModules : [];
+                userState.lastStudyDate = streakCalc.lastStudyDate;
+                return;
+            }
         }
     } catch (e) {
-        console.warn('Sin conexión para cargar progreso cloud, usando caché local.');
+        console.error('Error cargando estado:', e);
     }
-
-    const cloudMastered = Array.isArray(cloudData?.mastered_ids) ? cloudData.mastered_ids : [];
-    const localMastered = Array.isArray(localData?.masteredIds) ? localData.masteredIds : [];
-    const mergedMastered = Array.from(new Set([...cloudMastered, ...localMastered]));
-
-    const cloudMods = Array.isArray(cloudData?.completed_modules) ? cloudData.completed_modules : [];
-    const localMods = Array.isArray(localData?.completedModules) ? localData.completedModules : [];
-    const mergedMods = Array.from(new Set([...cloudMods, ...localMods]));
-
-    const cloudXp = Number(cloudData?.xp) || 0;
-    const localXp = Number(localData?.xp) || 0;
-    const mergedXp = Math.max(cloudXp, localXp);
-
-    const baseStreak = Math.max(Number(cloudData?.streak) || 1, Number(localData?.streak) || 1);
-    const latestDate = cloudData?.last_study_date || localData?.lastStudyDate || null;
-    const streakCalc = updateStreakForToday(latestDate, baseStreak);
-
-    userState = {
-        xp: mergedXp,
-        streak: streakCalc.streak,
-        hearts: cloudData?.hearts !== undefined ? Number(cloudData.hearts) : (localData?.hearts !== undefined ? Number(localData.hearts) : 5),
-        masteredIds: mergedMastered,
-        completedModules: mergedMods,
-        lastStudyDate: streakCalc.lastStudyDate
-    };
-
-    saveLocalCache();
-    await syncProgressToCloud();
-}
-
-function saveLocalCache() {
-    try {
-        localStorage.setItem(getLocalCacheKey(), JSON.stringify(userState));
-    } catch (e) {
-        console.error('Error guardando caché local:', e);
-    }
-}
-
-function saveState(immediateCloud = false) {
     userState.lastStudyDate = getTodayISO();
-    saveLocalCache();
+}
+
+function saveState() {
+    try {
+        userState.lastStudyDate = getTodayISO();
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(userState));
+    } catch (e) {
+        console.error('Error guardando estado:', e);
+    }
     updateHeaderStats();
-
-    if (!currentAuth.isAuthorized || !supabaseClient) return;
-
-    if (immediateCloud) {
-        clearTimeout(syncDebounceTimer);
-        syncProgressToCloud();
-    } else {
-        clearTimeout(syncDebounceTimer);
-        syncDebounceTimer = setTimeout(() => {
-            syncProgressToCloud();
-        }, 650);
-    }
-}
-
-async function syncProgressToCloud() {
-    if (!currentAuth.isAuthorized || !supabaseClient) return;
-    if (!navigator.onLine) {
-        pendingCloudSync = true;
-        updateSyncBadge('offline');
-        return;
-    }
-
-    updateSyncBadge('syncing');
-    try {
-        const payload = {
-            user_id: currentAuth.user.id,
-            email: currentAuth.email,
-            xp: userState.xp,
-            streak: userState.streak,
-            hearts: userState.hearts,
-            mastered_ids: userState.masteredIds,
-            completed_modules: userState.completedModules,
-            last_study_date: userState.lastStudyDate || getTodayISO(),
-            updated_at: new Date().toISOString()
-        };
-
-        const { error } = await supabaseClient
-            .from('user_progress')
-            .upsert(payload, { onConflict: 'user_id' });
-
-        if (error) throw error;
-        pendingCloudSync = false;
-        updateSyncBadge('synced');
-    } catch (err) {
-        console.error('Error sincronizando con Supabase:', err);
-        pendingCloudSync = true;
-        updateSyncBadge('error');
-    }
-}
-
-async function forceCloudSync() {
-    await syncProgressToCloud();
-    if (!pendingCloudSync) {
-        showToast('Progreso sincronizado con la nube.', 'success');
-    } else {
-        showToast('No se pudo conectar. Se sincronizará automáticamente al recuperar conexión.', 'info');
-    }
-}
-
-function updateSyncBadge(status) {
-    const badge = document.getElementById('sync-badge');
-    if (!badge) return;
-    if (status === 'syncing') {
-        badge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30';
-        badge.innerHTML = '<i class="fa-solid fa-rotate fa-spin"></i> Guardando...';
-    } else if (status === 'offline') {
-        badge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30';
-        badge.innerHTML = '<i class="fa-solid fa-wifi"></i> Offline (local)';
-    } else if (status === 'error') {
-        badge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30';
-        badge.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Pendiente';
-    } else {
-        badge.className = 'inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
-        badge.innerHTML = '<i class="fa-solid fa-cloud-check"></i> Sincronizado';
-    }
-}
-
-// ==========================================
-// PANEL DE ADMINISTRADOR (GESTIÓN DE ACCESOS)
-// ==========================================
-function showAdminPanel() {
-    if (currentAuth.role !== 'admin') return;
-    document.getElementById('home-view').classList.add('hidden');
-    document.getElementById('quiz-view').classList.add('hidden');
-    document.getElementById('result-view').classList.add('hidden');
-    document.getElementById('admin-view').classList.remove('hidden');
-    loadAdminUsers();
-}
-
-async function loadAdminUsers() {
-    if (currentAuth.role !== 'admin' || !supabaseClient) return;
-    const listEl = document.getElementById('admin-users-list');
-    listEl.innerHTML = '<div class="p-8 text-center text-sm text-slate-500">Cargando usuarios autorizados...</div>';
-
-    try {
-        const [{ data: users, error: uErr }, { data: progressRows }] = await Promise.all([
-            supabaseClient.from('authorized_users').select('*').order('created_at', { ascending: false }),
-            supabaseClient.from('user_progress').select('email, xp, mastered_ids, updated_at')
-        ]);
-
-        if (uErr) throw uErr;
-
-        const progressByEmail = {};
-        (progressRows || []).forEach(p => {
-            progressByEmail[(p.email || '').toLowerCase()] = p;
-        });
-
-        document.getElementById('admin-user-count').textContent = `${(users || []).length} usuarios`;
-
-        if (!users || users.length === 0) {
-            listEl.innerHTML = '<div class="p-8 text-center text-sm text-slate-500">No hay usuarios registrados.</div>';
-            return;
-        }
-
-        listEl.innerHTML = users.map(u => {
-            const prog = progressByEmail[u.email.toLowerCase()];
-            const xp = prog ? prog.xp : 0;
-            const masteredCount = prog && Array.isArray(prog.mastered_ids) ? prog.mastered_ids.length : 0;
-            const isSelf = u.email.toLowerCase() === currentAuth.email;
-
-            return `
-                <div class="p-4 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors">
-                    <div class="space-y-1 min-w-0">
-                        <div class="flex flex-wrap items-center gap-2">
-                            <span class="font-bold text-sm text-slate-900 dark:text-white truncate">${escapeHtml(u.full_name || u.email)}</span>
-                            <span class="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${u.role === 'admin' ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'}">${u.role === 'admin' ? 'Admin' : 'Estudiante'}</span>
-                            <span class="text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full ${u.is_active ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300' : 'bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300'}">${u.is_active ? 'Activo' : 'Suspendido'}</span>
-                        </div>
-                        <p class="text-xs text-slate-500 dark:text-slate-400 truncate">${escapeHtml(u.email)}</p>
-                        <p class="text-[11px] text-slate-400">Progreso: <strong class="text-amber-600 dark:text-amber-400">${xp} XP</strong> · ${masteredCount} preguntas dominadas</p>
-                    </div>
-                    <div class="flex items-center gap-2 shrink-0">
-                        ${!isSelf ? `
-                            <button onclick="toggleAuthorizedUserStatus('${u.id}', ${!u.is_active})" class="btn-press px-3 py-1.5 rounded-xl text-xs font-bold border ${u.is_active ? 'border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40' : 'border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-50 dark:hover:bg-emerald-950/40'}">
-                                ${u.is_active ? 'Suspender' : 'Reactivar'}
-                            </button>
-                            <button onclick="deleteAuthorizedUser('${u.id}', '${escapeHtml(u.email)}')" class="btn-press px-3 py-1.5 rounded-xl text-xs font-bold border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40" title="Eliminar autorización">
-                                <i class="fa-solid fa-trash"></i>
-                            </button>
-                        ` : `<span class="text-[11px] font-bold text-slate-400 italic">Tu cuenta</span>`}
-                    </div>
-                </div>
-            `;
-        }).join('');
-    } catch (err) {
-        console.error('Error cargando lista de usuarios:', err);
-        listEl.innerHTML = '<div class="p-8 text-center text-sm text-rose-500">Error cargando usuarios autorizados.</div>';
-    }
-}
-
-async function handleAddAuthorizedUser(event) {
-    event.preventDefault();
-    if (currentAuth.role !== 'admin' || !supabaseClient) return;
-
-    const email = document.getElementById('admin-new-email').value.trim().toLowerCase();
-    const fullName = document.getElementById('admin-new-name').value.trim();
-    const role = document.getElementById('admin-new-role').value;
-
-    try {
-        const { error } = await supabaseClient
-            .from('authorized_users')
-            .insert({ email, full_name: fullName, role, is_active: true });
-
-        if (error) throw error;
-        document.getElementById('admin-new-email').value = '';
-        document.getElementById('admin-new-name').value = '';
-        showToast(`Acceso autorizado para ${email}.`, 'success');
-        loadAdminUsers();
-    } catch (err) {
-        showToast(err.message.includes('duplicate') ? 'Ese correo ya está en la lista.' : 'No se pudo agregar el usuario.', 'error');
-    }
-}
-
-async function toggleAuthorizedUserStatus(id, newStatus) {
-    if (currentAuth.role !== 'admin' || !supabaseClient) return;
-    try {
-        const { error } = await supabaseClient
-            .from('authorized_users')
-            .update({ is_active: newStatus })
-            .eq('id', id);
-        if (error) throw error;
-        showToast(newStatus ? 'Acceso reactivado.' : 'Acceso suspendido.', 'info');
-        loadAdminUsers();
-    } catch (err) {
-        showToast('Error actualizando estado del usuario.', 'error');
-    }
-}
-
-async function deleteAuthorizedUser(id, email) {
-    if (currentAuth.role !== 'admin' || !supabaseClient) return;
-    if (!confirm(`¿Eliminar la autorización de ${email}?`)) return;
-    try {
-        const { error } = await supabaseClient
-            .from('authorized_users')
-            .delete()
-            .eq('id', id);
-        if (error) throw error;
-        showToast(`Autorización eliminada para ${email}.`, 'info');
-        loadAdminUsers();
-    } catch (err) {
-        showToast('Error eliminando usuario.', 'error');
-    }
 }
 
 function escapeHtml(str) {
@@ -676,20 +223,24 @@ function importProgressJSON(event) {
             }
 
             const validIds = new Set(getAllQuestions().map(q => q.uid));
-            userState.xp = Math.max(userState.xp, Math.max(0, Math.floor(p.xp)));
-            userState.streak = Math.max(userState.streak, Math.max(1, Math.floor(Number(p.streak) || 1)));
+            userState.xp = Math.max(0, Math.floor(p.xp));
+            userState.streak = Math.max(1, Math.floor(Number(p.streak) || 1));
             userState.hearts = Math.min(5, Math.max(1, Math.floor(Number(p.hearts) || 5)));
-            userState.masteredIds = Array.from(new Set([...userState.masteredIds, ...p.masteredIds.filter(id => typeof id === 'string' && validIds.has(id))]));
-            userState.completedModules = Array.from(new Set([...userState.completedModules, ...p.completedModules.filter(m => typeof m === 'string')]));
+            userState.masteredIds = p.masteredIds.filter(id => typeof id === 'string' && validIds.has(id));
+            userState.completedModules = p.completedModules.filter(m => typeof m === 'string');
 
-            saveState(true);
+            saveState();
             renderUnits();
-            showToast(`Progreso fusionado y sincronizado: ${userState.xp} XP.`, 'success');
+            showToast(`Progreso restaurado: ${userState.xp} XP y ${userState.masteredIds.length} preguntas dominadas.`, 'success');
         } catch (err) {
             showToast('Archivo .json inválido o incompatible con NotariadoQuest.', 'error');
         } finally {
             event.target.value = '';
         }
+    };
+    reader.onerror = function() {
+        showToast('Error al leer el archivo seleccionado.', 'error');
+        event.target.value = '';
     };
     reader.readAsText(file);
 }
@@ -840,7 +391,6 @@ function showHome() {
     document.getElementById('home-view').classList.remove('hidden');
     document.getElementById('quiz-view').classList.add('hidden');
     document.getElementById('result-view').classList.add('hidden');
-    document.getElementById('admin-view').classList.add('hidden');
     updateHeaderStats();
     renderUnits();
 }
@@ -884,7 +434,6 @@ function launchQuizUI(questions, moduleKey) {
 
     document.getElementById('home-view').classList.add('hidden');
     document.getElementById('result-view').classList.add('hidden');
-    document.getElementById('admin-view').classList.add('hidden');
     document.getElementById('quiz-view').classList.remove('hidden');
     renderQuestion();
 }
@@ -1068,7 +617,7 @@ function checkAnswer() {
         feedbackRationale.className = 'text-xs sm:text-sm leading-relaxed text-rose-900 dark:text-rose-200';
     }
 
-    saveState(false);
+    saveState();
     document.getElementById('check-btn').classList.add('hidden');
     document.getElementById('next-btn').classList.remove('hidden');
 }
@@ -1076,7 +625,7 @@ function checkAnswer() {
 function nextQuestion() {
     if (userState.hearts <= 0) {
         userState.hearts = 5;
-        saveState(false);
+        saveState();
         showToast('Te quedaste sin vidas; las hemos recargado a 5 para que sigas repasando.', 'info');
     }
 
@@ -1095,7 +644,7 @@ function finishQuiz() {
     if (currentQuiz.moduleKey && accuracy >= 70 && !userState.completedModules.includes(currentQuiz.moduleKey)) {
         userState.completedModules.push(currentQuiz.moduleKey);
     }
-    saveState(true);
+    saveState();
 
     document.getElementById('quiz-view').classList.add('hidden');
     document.getElementById('result-view').classList.remove('hidden');
@@ -1103,4 +652,12 @@ function finishQuiz() {
     document.getElementById('result-accuracy').textContent = `${accuracy}%`;
 }
 
-initApp();
+function init() {
+    initTheme();
+    registerServiceWorker();
+    loadState();
+    updateHeaderStats();
+    renderUnits();
+}
+
+init();
